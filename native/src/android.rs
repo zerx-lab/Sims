@@ -5,14 +5,14 @@
 //! coordinates are native panel pixels, so points on a rotated skin are mapped back first.
 
 use crate::backend::{coalesce, AbortOnDrop, BackendEvent, Ctx, Input, Run};
-use crate::frame::encode_rgb_jpeg;
+use crate::frame::{encode_jpeg, Latest, Pixels};
 use crate::geometry::{displayed_to_native, oriented, to_pixel, unit, Rotation, Scroller, Step};
 use crate::protocol::{Button, KeyPhase, LogLevel, TouchPhase};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::service::interceptor::InterceptedService;
 use tonic::service::Interceptor;
@@ -133,32 +133,6 @@ struct RawFrame {
     h: u32,
 }
 
-/// Latest-wins hand-over between the gRPC reader and the JPEG encoder.
-#[derive(Default)]
-struct Slot {
-    frame: Mutex<Option<RawFrame>>,
-    ready: Notify,
-}
-
-impl Slot {
-    fn put(&self, f: RawFrame) {
-        if let Ok(mut g) = self.frame.lock() {
-            *g = Some(f);
-        }
-        self.ready.notify_one();
-    }
-
-    async fn take(&self) -> RawFrame {
-        loop {
-            let taken = self.frame.lock().ok().and_then(|mut g| g.take());
-            if let Some(f) = taken {
-                return f;
-            }
-            self.ready.notified().await;
-        }
-    }
-}
-
 /// How to reach the guest through adb (used for the paste key the emulator's own key map lacks).
 #[derive(Debug, Clone)]
 pub struct Adb {
@@ -242,7 +216,7 @@ async fn stream_frames(
         .map_err(|s| describe(&s))?
         .into_inner();
 
-    let slot = Arc::new(Slot::default());
+    let slot = Arc::new(Latest::default());
     let _encoder = AbortOnDrop(tokio::spawn(encode_loop(
         Arc::clone(&slot),
         Arc::clone(shared),
@@ -262,7 +236,7 @@ async fn stream_frames(
                 }
                 let rot = fmt.rotation.as_ref().map_or(0, |r| r.rotation) as u32;
                 shared.rotation.store(rot, Ordering::Relaxed);
-                slot.put(RawFrame {
+                let _ = slot.put(RawFrame {
                     rgb: img.image,
                     w,
                     h,
@@ -274,13 +248,13 @@ async fn stream_frames(
     }
 }
 
-async fn encode_loop(slot: Arc<Slot>, shared: Arc<Shared>, ctx: Ctx) {
+async fn encode_loop(slot: Arc<Latest<RawFrame>>, shared: Arc<Shared>, ctx: Ctx) {
     let mut reported = (0u32, 0u32);
     loop {
         let raw = slot.take().await;
         let (w, h) = (raw.w, raw.h);
         let jpeg = tokio::task::spawn_blocking(move || {
-            encode_rgb_jpeg(&raw.rgb, raw.w, raw.h, JPEG_QUALITY)
+            encode_jpeg(&raw.rgb, raw.w, raw.h, Pixels::Rgb, JPEG_QUALITY)
         })
         .await;
         match jpeg {

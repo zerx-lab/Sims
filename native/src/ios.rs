@@ -1,4 +1,7 @@
-//! iOS backend: frames from `axe stream-video --format raw`, input through one `axe serve` per device.
+//! iOS backend: frames from `axe stream-video --format bgra`, input through one `axe serve` per device.
+//!
+//! AXe's own JPEG output manages about 7 fps whatever the scale, while its BGRA output keeps up with
+//! 30 fps, so frames arrive as raw pixels and are encoded here, latest-wins, on the blocking pool.
 //!
 //! Pointer input uses AXe's *selected* input mode: `touch --down` returns a contact token that later
 //! `touch --down --contact-token T` (move) and `touch --up --contact-token T` calls reuse, so a drag is
@@ -6,8 +9,8 @@
 //! `tap` / `swipe` computed when the pointer is released. AXe coordinates are points in the current
 //! orientation.
 
-use crate::backend::{coalesce, Ctx, Input, Run};
-use crate::frame::{jpeg_size, read_frame};
+use crate::backend::{coalesce, AbortOnDrop, BackendEvent, Ctx, Input, Run};
+use crate::frame::{encode_jpeg, Latest, Pixels};
 use crate::geometry::{scale_for, unit, Scroller, Step};
 use crate::protocol::{Button, KeyPhase, LogLevel, NoticeKind, TouchPhase};
 use serde::Deserialize;
@@ -21,7 +24,14 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 
 const FPS: &str = "30";
-const JPEG_QUALITY: &str = "80";
+const JPEG_QUALITY: u8 = 80;
+/// Frame widths are kept a multiple of this many pixels. AXe pads BGRA rows (64-byte alignment
+/// observed), so such a width carries no padding under any row alignment up to 256 bytes.
+const WIDTH_STEP: u32 = 64;
+/// How often the input worker re-reads the screen to notice rotations made outside the page.
+const DISPLAYS_POLL: Duration = Duration::from_secs(2);
+/// How long an ended stream waits for a changed screen before it reports a failure.
+const RESTART_WAIT: Duration = Duration::from_secs(3);
 const SCROLL_REST: Duration = Duration::from_millis(120);
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 const DISPLAYS_WAIT: Duration = Duration::from_secs(10);
@@ -53,9 +63,59 @@ impl Displays {
         (d.w > 0.0 && d.h > 0.0).then_some(d)
     }
 
-    fn long_pixels(&self) -> u32 {
-        (self.w.max(self.h) * self.scale.max(1.0)).round() as u32
+    /// Pixel size of the current orientation.
+    fn pixels(&self) -> (u32, u32) {
+        let s = self.scale.max(1.0);
+        ((self.w * s).round() as u32, (self.h * s).round() as u32)
     }
+}
+
+/// Exact size of the BGRA frames AXe streams for one `--scale` argument.
+#[derive(Debug, Clone, PartialEq)]
+struct Layout {
+    scale: String,
+    w: u32,
+    h: u32,
+}
+
+impl Layout {
+    fn bytes(&self) -> usize {
+        self.w as usize * self.h as usize * 4
+    }
+}
+
+/// The BGRA stream has no framing, so the frame size must be known exactly. AXe sizes each edge as
+/// `floor(pixels * scale)` and pads rows; this picks a scale whose width is a multiple of
+/// [`WIDTH_STEP`] (no padding) with both products well clear of an integer, so floating-point
+/// rounding inside AXe cannot change either edge. Prefers the largest width within `long_px`.
+fn layout(d: &Displays, long_px: u32) -> Option<Layout> {
+    let (pw, ph) = d.pixels();
+    if pw < WIDTH_STEP || ph == 0 {
+        return None;
+    }
+    let fit = (f64::from(pw) * scale_for(long_px, pw.max(ph))) as u32 / WIDTH_STEP;
+    let max = pw / WIDTH_STEP;
+    // Within the target first (largest to smallest), then larger ones if none of those works.
+    let steps = (1..=fit.min(max)).rev().chain(fit.saturating_add(1)..=max);
+    steps.map(|k| k * WIDTH_STEP).find_map(|w| {
+        let scale = if w == pw {
+            "1".to_string()
+        } else {
+            format!("{:.9}", (f64::from(w) + 0.5) / f64::from(pw))
+        };
+        // Check against the value AXe will parse, not the one that was printed.
+        let s: f64 = scale.parse().ok()?;
+        if !(0.1..=1.0).contains(&s) {
+            return None;
+        }
+        let (ew, eh) = (f64::from(pw) * s, f64::from(ph) * s);
+        let clear = |v: f64| (0.02..=0.98).contains(&v.fract()) || s == 1.0;
+        (ew.floor() as u32 == w && clear(ew) && clear(eh)).then(|| Layout {
+            scale,
+            w,
+            h: eh.floor() as u32,
+        })
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -365,52 +425,76 @@ fn spawn_error(e: &std::io::Error) -> String {
 pub fn start(udid: String, axe: PathBuf, long_px: u32, ctx: Ctx) -> Run {
     let (tx, rx) = mpsc::unbounded_channel();
     let (disp_tx, disp_rx) = watch::channel(None);
-    let (aspect_tx, aspect_rx) = watch::channel(false);
     let stream = tokio::spawn(stream_task(
         axe.clone(),
         udid.clone(),
         long_px,
         disp_rx,
-        aspect_tx,
         ctx.clone(),
     ));
-    let input = tokio::spawn(input_task(axe, udid, rx, disp_tx, aspect_rx, ctx));
+    let input = tokio::spawn(input_task(axe, udid, rx, disp_tx, ctx));
     Run::new(tx, vec![stream.abort_handle(), input.abort_handle()])
 }
 
+/// Streams the screen the input worker reports, restarting whenever that screen changes.
 async fn stream_task(
     axe: PathBuf,
     udid: String,
     long_px: u32,
     mut displays: watch::Receiver<Option<Displays>>,
-    aspect: watch::Sender<bool>,
     ctx: Ctx,
 ) {
-    // The scale needs the device's pixel size, which the input worker reads from `axe displays`.
-    let known = match tokio::time::timeout(DISPLAYS_WAIT, displays.wait_for(Option::is_some)).await
-    {
-        Ok(Ok(d)) => d.clone(),
+    match tokio::time::timeout(DISPLAYS_WAIT, displays.wait_for(Option::is_some)).await {
+        Ok(Ok(_)) => {}
         Ok(Err(_)) => return, // input worker is gone and has reported why
-        Err(_) => None,
-    };
-    let scale = known
-        .as_ref()
-        .map_or(1.0, |d| scale_for(long_px, d.long_pixels()));
-    if let Err(msg) = stream_frames(&axe, &udid, scale, &aspect, &ctx).await {
-        ctx.fail(msg);
+        Err(_) => {
+            ctx.fail("无法读取模拟器屏幕信息".to_string());
+            return;
+        }
+    }
+    loop {
+        let Some(d) = displays.borrow_and_update().clone() else {
+            return;
+        };
+        let Some(layout) = layout(&d, long_px) else {
+            ctx.fail(format!("无法为 {}×{} pt 的屏幕选择画面尺寸", d.w, d.h));
+            return;
+        };
+        tokio::select! {
+            msg = stream_frames(&axe, &udid, &d, &layout, &ctx) => {
+                // AXe stops when the screen changes; a rotation then shows up as new displays.
+                match tokio::time::timeout(RESTART_WAIT, displays.changed()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return,
+                    Err(_) => {
+                        ctx.fail(msg);
+                        return;
+                    }
+                }
+            }
+            changed = displays.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
     }
 }
 
-async fn stream_frames(
-    axe: &Path,
-    udid: &str,
-    scale: f64,
-    aspect: &watch::Sender<bool>,
-    ctx: &Ctx,
-) -> Result<(), String> {
-    // AXe takes the scale in hundredths; report sizes from the value it will really use.
-    let scale = (scale.clamp(0.1, 1.0) * 100.0).round() / 100.0;
-    let mut child = Command::new(axe)
+/// Spare frame buffers; at most two are ever idle (one replaced unread, one back from the encoder).
+type Spares = Arc<Mutex<Vec<Vec<u8>>>>;
+
+fn recycle(spares: &Spares, buf: Vec<u8>) {
+    if let Ok(mut g) = spares.lock() {
+        if g.len() < 2 {
+            g.push(buf);
+        }
+    }
+}
+
+/// Runs one AXe stream until it ends; returns why it ended.
+async fn stream_frames(axe: &Path, udid: &str, d: &Displays, layout: &Layout, ctx: &Ctx) -> String {
+    let spawned = Command::new(axe)
         .args([
             "stream-video",
             "--udid",
@@ -418,23 +502,29 @@ async fn stream_frames(
             "--fps",
             FPS,
             "--format",
-            "raw",
-            "--quality",
-            JPEG_QUALITY,
+            "bgra",
+            "--scale",
+            &layout.scale,
+            "--screen-id",
+            &d.id.to_string(),
+            "--screen-uuid",
+            &d.uuid,
         ])
-        .args(["--scale", &format!("{scale:.2}")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| spawn_error(&e))?;
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => return spawn_error(&e),
+    };
     let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        return Err("无法读取 AXe 画面流".to_string());
+        return "无法读取 AXe 画面流".to_string();
     };
     let last_err = Arc::new(Mutex::new(String::new()));
     let sink = Arc::clone(&last_err);
-    let _stderr_task = crate::backend::AbortOnDrop(tokio::spawn(async move {
+    let _stderr_task = AbortOnDrop(tokio::spawn(async move {
         let mut buf = Vec::new();
         // Keep the tail only: AXe prints its diagnostics once and then goes quiet.
         let mut chunk = [0u8; 1024];
@@ -452,34 +542,70 @@ async fn stream_frames(
         }
     }));
 
-    let mut reported = (0u32, 0u32);
+    let slot = Arc::new(Latest::<Vec<u8>>::default());
+    let spares: Spares = Arc::default();
+    let _encoder = AbortOnDrop(tokio::spawn(encode_loop(
+        Arc::clone(&slot),
+        Arc::clone(&spares),
+        (layout.w, layout.h),
+        d.pixels(),
+        ctx.clone(),
+    )));
+    let size = layout.bytes();
     loop {
-        match read_frame(&mut stdout).await {
-            Ok(Some(jpeg)) => {
-                let Some((w, h)) = jpeg_size(&jpeg) else {
-                    return Err("AXe 返回了无法识别的画面数据".to_string());
-                };
-                ctx.frame(jpeg);
-                if (w, h) != reported {
-                    reported = (w, h);
-                    aspect.send_replace(w > h);
-                    let (dw, dh) = (
-                        (f64::from(w) / scale).round() as u32,
-                        (f64::from(h) / scale).round() as u32,
-                    );
-                    ctx.emit(crate::backend::BackendEvent::Live { w: dw, h: dh });
+        let spare = spares.lock().ok().and_then(|mut g| g.pop());
+        let mut buf = spare.unwrap_or_else(|| vec![0; size]);
+        if stdout.read_exact(&mut buf).await.is_err() {
+            break;
+        }
+        if let Some(stale) = slot.put(buf) {
+            recycle(&spares, stale);
+        }
+    }
+    let _ = child.start_kill();
+    let tail = last_err.lock().map(|g| g.clone()).unwrap_or_default();
+    let tail = tail.lines().last().unwrap_or_default().trim().to_string();
+    if tail.is_empty() {
+        "AXe 画面流已结束(模拟器是否已关闭?)".to_string()
+    } else {
+        format!("AXe 画面流已结束: {tail}")
+    }
+}
+
+/// Encodes the newest BGRA frame of size `frame`; reports `device` pixels once frames flow.
+async fn encode_loop(
+    slot: Arc<Latest<Vec<u8>>>,
+    spares: Spares,
+    frame: (u32, u32),
+    device: (u32, u32),
+    ctx: Ctx,
+) {
+    let mut live = false;
+    loop {
+        let buf = slot.take().await;
+        let done = tokio::task::spawn_blocking(move || {
+            let jpeg = encode_jpeg(&buf, frame.0, frame.1, Pixels::Bgra, JPEG_QUALITY);
+            (jpeg, buf)
+        })
+        .await;
+        match done {
+            Ok((jpeg, buf)) => {
+                recycle(&spares, buf);
+                match jpeg {
+                    Ok(bytes) => {
+                        ctx.frame(bytes);
+                        if !live {
+                            live = true;
+                            ctx.emit(BackendEvent::Live {
+                                w: device.0,
+                                h: device.1,
+                            });
+                        }
+                    }
+                    Err(e) => ctx.log(LogLevel::Warn, format!("JPEG 编码失败: {e}")),
                 }
             }
-            Ok(None) | Err(_) => {
-                let _ = child.start_kill();
-                let tail = last_err.lock().map(|g| g.clone()).unwrap_or_default();
-                let tail = tail.lines().last().unwrap_or_default().trim().to_string();
-                return Err(if tail.is_empty() {
-                    "AXe 画面流已结束(模拟器是否已关闭?)".to_string()
-                } else {
-                    format!("AXe 画面流已结束: {tail}")
-                });
-            }
+            Err(e) => ctx.log(LogLevel::Warn, format!("JPEG 编码任务异常: {e}")),
         }
     }
 }
@@ -511,7 +637,6 @@ async fn input_task(
     udid: String,
     mut rx: mpsc::UnboundedReceiver<Input>,
     disp_tx: watch::Sender<Option<Displays>>,
-    mut aspect: watch::Receiver<bool>,
     ctx: Ctx,
 ) {
     let serve = match Serve::spawn(&axe, &udid).await {
@@ -537,12 +662,16 @@ async fn input_task(
         w.ctx.fail(e.message().to_string());
         return;
     }
+    let mut poll = tokio::time::interval(DISPLAYS_POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    poll.reset();
     loop {
         let first = tokio::select! {
             msg = rx.recv() => msg,
-            Ok(()) = aspect.changed() => {
-                if let Err(e) = w.refresh_displays(3).await {
-                    w.ctx.fail(e.message().to_string());
+            _ = poll.tick() => {
+                // Rotations made in Simulator itself; the stream restarts on a changed screen.
+                if let Err(ExecError::Dead(msg)) = w.refresh_displays(1).await {
+                    w.ctx.fail(msg);
                     return;
                 }
                 continue;
@@ -1045,7 +1174,52 @@ mod tests {
         let result = parse_reply(reply).unwrap();
         let d = Displays::from_result(&result).unwrap();
         assert_eq!((d.w, d.h, d.scale, d.id), (402.0, 874.0, 3.0, 1));
-        assert_eq!(d.long_pixels(), 2622);
+        assert_eq!(d.pixels(), (1206, 2622));
         assert!(Displays::from_result(&Value::Null).is_none());
+    }
+
+    /// Sizes AXe 2.2 produced on an iPhone 17 (1206×2622 px) for these exact `--scale` values.
+    #[test]
+    fn layouts_match_what_axe_streams() {
+        let d = disp();
+        let l = layout(&d, 1253).unwrap();
+        assert_eq!((l.scale.as_str(), l.w, l.h), ("0.478026534", 576, 1253));
+        assert_eq!(l.bytes(), 2_886_912);
+        let l = layout(&d, 900).unwrap();
+        assert_eq!((l.w, l.h), (384, 835));
+        let l = layout(&d, 5000).unwrap();
+        assert_eq!((l.w, l.h), (1152, 2505));
+    }
+
+    #[test]
+    fn layouts_stay_within_axe_limits() {
+        let d = disp();
+        // Below AXe's 0.1 minimum scale the smallest legal width wins.
+        let l = layout(&d, 10).unwrap();
+        assert_eq!(l.w, 128);
+        for long in [100, 640, 1000, 1500, 2622, 4000] {
+            let l = layout(&d, long).unwrap();
+            let s: f64 = l.scale.parse().unwrap();
+            assert!(
+                (0.1..=1.0).contains(&s) && l.w.is_multiple_of(WIDTH_STEP),
+                "{long}: {l:?}"
+            );
+        }
+        let square = Displays {
+            w: 64.0,
+            h: 64.0,
+            scale: 1.0,
+            id: 1,
+            uuid: "U".into(),
+        };
+        assert_eq!(layout(&square, 64).unwrap().scale, "1");
+        let tiny = Displays {
+            w: 20.0,
+            h: 40.0,
+            scale: 1.0,
+            id: 1,
+            uuid: "U".into(),
+        };
+        assert!(layout(&tiny, 100).is_none());
     }
 }
