@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Sims</title>
+<style>
+{{CSS}}
+</style>
+</head>
+<body>
+<div id="layout">
+  <div id="device">
+    <div id="screenwrap">
+      <canvas id="screen" tabindex="0" aria-label="设备屏幕"></canvas>
+      <div id="overlay" role="status">
+        <div class="spin"></div>
+        <svg class="glyph" viewBox="0 0 24 24" hidden><path id="glyph-path" d="M12 8v5m0 3.2v.05M10.3 4.6 3.5 16.4A2 2 0 0 0 5.2 19.4h13.6a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0z"/></svg>
+        <div class="title"></div>
+        <div class="sub"></div>
+        <code hidden></code>
+        <button type="button" hidden>重试</button>
+      </div>
+    </div>
+  </div>
+  <nav id="toolbar" aria-label="设备按键"></nav>
+</div>
+<div id="pill" aria-live="polite"><span class="dot"></span><span class="name"></span><span class="fps"></span></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script>
+{{JS}}
+</script>
+</body>
+</html>

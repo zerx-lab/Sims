@@ -1,0 +1,13 @@
+schema = 1
+id = "sims"
+name = "Sims"
+version = "0.1.0"
+description = "Android 模拟器与 iOS 模拟器的统一管理台:自动发现 Android Studio / SDK 与 Xcode,创建、启动、关闭、清除和删除虚拟设备,下载系统镜像,并把设备画面实时投到 Tern 里直接触控。"
+icon = "vibrate"
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "console"
+title = "模拟器"
+icon = "vibrate"
