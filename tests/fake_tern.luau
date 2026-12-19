@@ -885,6 +885,14 @@ function F.new(opts: { [string]: any }?)
 			focus = function(_self: any, pane: number)
 				w.focused = pane
 			end,
+			-- Docks: `{pane, target, dir}`.
+			dock = function(_self: any, pane: number, target: number?, dir: string?, reveal: any): (boolean, string?)
+				table.insert(w.docked, { pane = pane, target = target, dir = dir })
+				if reveal == nil or reveal.focus ~= false then
+					w.focused = pane
+				end
+				return true, nil
+			end,
 			close = function(_self: any, pane: number)
 				w.panes[pane] = nil
 				table.insert(w.closed, pane)
@@ -910,6 +918,7 @@ function F.new(opts: { [string]: any }?)
 				return pane
 			end,
 		}
+		w.docked = {} :: { any }
 		-- File opens: `{target, how}`.
 		w.files_opened = {} :: { any }
 		function cx:open(target: string, how: string?)
@@ -945,9 +954,11 @@ function F.new(opts: { [string]: any }?)
 			return a
 		end
 		-- Browser ops: "blocks" answers with `w.browser_blocks` and "open" with a new block, both
-		-- on the next drain.
+		-- on the next drain; with `w.browser_refuses` set, a docked "open" (one with `how`) answers
+		-- that error instead, as Tern does with links set to the default browser.
 		w.browser_ops = {} :: { any }
 		w.browser_blocks = {} :: { any }
+		w.browser_refuses = nil :: any
 		cx.browser = {
 			call = function(_self: any, op: any): any
 				table.insert(w.browser_ops, op)
@@ -955,6 +966,8 @@ function F.new(opts: { [string]: any }?)
 				table.insert(env.queue, function()
 					if op.op == "blocks" then
 						a.settle({ ok = { blocks = w.browser_blocks } })
+					elseif w.browser_refuses and op.how ~= nil then
+						a.settle({ error = w.browser_refuses })
 					else
 						local pane = new_id()
 						table.insert(w.browser_blocks, { block = pane, url = op.url })

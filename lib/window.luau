@@ -52,6 +52,9 @@ local function open_console(cx: WindowCx)
 end
 
 -- Shows a screen page in a browser block beside `owner`, focusing the one already showing it.
+-- With Settings › General › Links set to the default browser, Tern refuses docked browser blocks
+-- (kind "unsupported") but still opens a picture-in-picture one, so the page opens that way and
+-- is docked beside `owner`: it stays in Tern either way.
 local function show_screen(cx: WindowCx, url: string, owner: number?)
 	cx.browser:call({ op = "blocks" }):next(function(result, _err, cx2)
 		if cx2 == nil then
@@ -68,8 +71,26 @@ local function show_screen(cx: WindowCx, url: string, owner: number?)
 			end
 		end
 		cx2.browser:call({ op = "open", owner = owner, url = url, how = "beside" }):next(function(r, err, cx3)
-			local failure = err or (if r and r.error then r.error.message else nil)
-			if failure and cx3 then
+			if cx3 == nil then
+				return
+			end
+			local e = if r then r.error else nil
+			if err == nil and e and e.kind == "unsupported" and owner ~= nil then
+				cx3.browser:call({ op = "open", owner = owner, url = url }):next(function(r2, err2, cx4)
+					if cx4 == nil then
+						return
+					end
+					local block = if r2 and r2.ok then r2.ok.block else nil
+					if type(block) == "number" then
+						cx4.layout:dock(block, owner, "right", { focus = true })
+						return
+					end
+					cx4:toast("error", "打开设备画面失败", err2 or (if r2 and r2.error then r2.error.message else nil))
+				end)
+				return
+			end
+			local failure = err or (if e then e.message else nil)
+			if failure then
 				cx3:toast("error", "打开设备画面失败", failure)
 			end
 		end)

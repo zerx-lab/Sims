@@ -140,6 +140,46 @@ do
 	assert(stopped, "simctl shutdown after the page asked")
 end
 
+-- ---------------------------------------------------------------- links set to the default browser
+
+do
+	local w = setup(true)
+	local env = w.env
+	w.win.browser_refuses = {
+		kind = "unsupported",
+		message = "web links open in the default browser here (Settings › General › Links): open the page there",
+	}
+	env.commands.screen.run(w.win.cx)
+	w.win.picks[1].answer.settle(item(w.win.picks[1], "iPhone 18 Pro"))
+	env.advance(3000)
+	env.spawns[#env.spawns].out('{"ev":"ready","port":5000,"version":"0.1.0"}')
+	env.advance(1000)
+	local op = last_op(w)
+	assert(op and op.op == "open" and op.how == nil, "reopened as picture-in-picture")
+	eq(w.win.browser_ops[#w.win.browser_ops - 1].how, "beside", "docked open tried first")
+	eq(#w.win.files_opened, 0, "not handed to the system browser")
+	local block = w.win.browser_blocks[1].block
+	local dock = w.win.docked[1]
+	assert(dock, "picture-in-picture docked")
+	eq(dock.pane, block, "the page's block docked")
+	eq(dock.target, op.owner, "beside the owner")
+	eq(dock.dir, "right", "to the right")
+	eq(w.win.focused, block, "page focused")
+	for _, t in w.win.toasts do
+		assert(t.level ~= "error", "no error toast: " .. t.text)
+	end
+
+	-- Any other refusal is still reported.
+	w.win.browser_refuses = { kind = "failed", message = "the browser block did not mount" }
+	w.win.browser_blocks = {}
+	env.commands.screen.run(w.win.cx)
+	w.win.picks[2].answer.settle(item(w.win.picks[2], "iPhone 18 Pro"))
+	env.drain()
+	eq(#w.win.docked, 1, "nothing docked")
+	local t = w.win.toasts[#w.win.toasts]
+	eq(t.text, "打开设备画面失败", "failure toasted")
+end
+
 -- ---------------------------------------------------------------- boot failure reaches the window
 
 do
