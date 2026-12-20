@@ -6,6 +6,7 @@ description = "Android 模拟器与 iOS 模拟器的统一管理台:自动发现
 icon = "vibrate"
 host = "host.luau"
 window = "window.luau"
+styles = ["console.css"]
 
 [[blocks]]
 id = "console"

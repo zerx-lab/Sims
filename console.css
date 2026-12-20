@@ -1,0 +1,7 @@
+/* Tables size their columns to the width they get, but two parts of Tern's table reach past
+   it: the rows bleed 7px out on each side (room for the selection plate) and a hidden probe
+   measures every column at its natural width. Inside a scrolling box, such as a split pane,
+   either one adds a sideways scrollbar. Clip sideways only; rows still scroll up and down. */
+.sf-main[data-surface="plugin.sims.console"] .sf-table {
+	overflow-x: clip;
+}
