@@ -338,9 +338,9 @@ local function nav(state: State): Node
 		key = "nav",
 		active = state.view,
 		items = {
-			{ id = "devices", label = { span("设备 "), span(tostring(count), "muted") } },
-			{ id = "images", label = { span("系统镜像 "), span(tostring(installed), "muted") } },
-			{ id = "setup", label = { span("环境") } },
+			{ id = "devices", label = "设备", badge = tostring(count) },
+			{ id = "images", label = "系统镜像", badge = tostring(installed) },
+			{ id = "setup", label = "环境" },
 		} :: { any },
 	})
 end
@@ -410,63 +410,41 @@ local function filter_bar(state: State): Node
 		about = "Xcode 的 iPhone 与 iPad 模拟器"
 	end
 	local items: { any } = {
-		{ id = "all", label = { span("全部 "), span(tostring(na + ni), "muted") } },
-		{ id = "android", label = { span("Android "), span(tostring(na), "muted") } },
+		{ id = "all", label = "全部", badge = tostring(na + ni) },
+		{ id = "android", label = "Android", badge = tostring(na) },
 	}
 	if is_macos() then
-		table.insert(items, { id = "ios", label = { span("iOS "), span(tostring(ni), "muted") } })
+		table.insert(items, { id = "ios", label = "iOS", badge = tostring(ni) })
 	end
-	return N("row", { key = "bar", justify = "between", align = "center" }, {
+	return N("row", { key = "bar", justify = "between", align = "center", gap = "sm", wrap = true }, {
 		muted(about, "about"),
 		N("tabs", { key = "filter", variant = "segmented", active = state.filter, items = items }),
 	})
 end
 
--- The live screen inside the card, or what stands in for it.
-local function screen_part(d: types.Device): Node?
-	if d.state ~= "on" or not store.settings().inline then
-		return nil
-	end
-	local status = bridge.status()
-	if status == "building" then
-		return N("spinner", { key = "screen", style = "dots", label = "首次使用：正在构建画面组件（约 1–3 分钟）…" })
-	elseif status == "error" then
-		return ui.card("画面组件不可用", {
-			btn("重试", "bridge_retry", { key = "end", size = "sm", icon = "repeat" }),
-			ui.code(bridge.error() or "未知错误"),
-		}, { key = "screen", tone = "error", icon = "warn", ["end"] = "main.devices.detail.screen.end" })
-	end
-	local url = bridge.url(d.id, true)
-	if url == nil then
-		return N("shimmer", { key = "screen", text = "正在连接 " .. d.name .. " 的画面…" })
-	end
-	return N("web", { key = "screen", url = url, title = d.name, h = "62vh" })
-end
-
+-- What the table row doesn't already say (its name, system, model, state and size).
 local function facts(d: types.Device): Node
 	local items: { { Spans } } = {}
 	local function add(label: string, value: Spans)
 		table.insert(items, { label :: Spans, value })
 	end
-	local st: { Span } = { state_word(d) }
 	if d.serial then
-		table.insert(st, span("  " .. d.serial, "muted mono"))
+		add("序列号", { span(d.serial, "mono") })
 	end
-	add("状态", st)
-	local sys: { Span } = os_spans(d)
+	local sys: { Span } = {}
 	if d.tag then
-		table.insert(sys, span(" · " .. d.tag, "muted"))
+		table.insert(sys, span(d.tag))
 	end
 	if d.abi then
-		table.insert(sys, span(" · " .. d.abi, "muted mono"))
+		table.insert(sys, span((if #sys > 0 then " · " else "") .. d.abi, "mono"))
 	end
-	add("系统", sys)
-	local model: { Span } = { span(d.model) }
+	if #sys > 0 then
+		add("镜像", sys)
+	end
 	local sc = screen_text(d.screen)
 	if sc then
-		table.insert(model, span(" · " .. sc, "muted"))
+		add("屏幕", sc)
 	end
-	add("机型", model)
 	if d.platform == "android" then
 		local cfg = android.config(store.sdk(), avd_name(d))
 		if cfg then
@@ -483,9 +461,6 @@ local function facts(d: types.Device): Node
 				add("配置", table.concat(parts, " · "))
 			end
 		end
-	end
-	if d.size then
-		add("占用", { span(util.size(d.size), "mono") })
 	end
 	if d.udid then
 		add("UDID", { span(d.udid, "mono") })
@@ -515,12 +490,6 @@ local function more_menu(d: types.Device): Node
 			table.insert(items, { id = "statusbar_clean", label = "整洁状态栏（9:41）", icon = "sparkle" })
 			table.insert(items, { id = "statusbar_reset", label = "恢复状态栏", icon = "undo" })
 		end
-		table.insert(items, "-")
-		table.insert(items, {
-			id = "toggle_inline",
-			label = "在卡片中显示画面",
-			checked = store.settings().inline,
-		})
 	elseif d.state == "off" then
 		table.insert(items, { id = "rename", label = "重命名…", icon = "pen", keys = { "e" } })
 		if d.platform == "android" then
@@ -539,8 +508,15 @@ local function more_menu(d: types.Device): Node
 	return N("menu", { key = "more", icon = "more", size = "sm", title = "更多操作", align = "end", items = items })
 end
 
+local primary: (d: types.Device) -> Node?
+
+-- Every action in one row, the main one first.
 local function actions_row(d: types.Device): Node
 	local row: { Node } = {}
+	local p = primary(d)
+	if p then
+		table.insert(row, p)
+	end
 	if d.state == "on" then
 		table.insert(row, btn("关闭", "stop", { key = "stop", size = "sm", icon = "power", keys = { "s" } }))
 		table.insert(row, btn("截图", "shot", { key = "shot", size = "sm", icon = "image", keys = { "p" } }))
@@ -568,21 +544,21 @@ local function actions_row(d: types.Device): Node
 	return N("row", { key = "actions", gap = "sm", wrap = true }, row)
 end
 
-local function primary(d: types.Device): Node?
+primary = function(d: types.Device): Node?
 	if not d.available then
 		if d.platform == "android" then
-			return btn("下载所需镜像", "fix_image", { key = "end", size = "sm", variant = "primary", icon = "download" })
+			return btn("下载所需镜像", "fix_image", { key = "primary", size = "sm", variant = "primary", icon = "download" })
 		end
 		return nil
 	elseif d.state == "off" then
-		return btn("启动", "start", { key = "end", size = "sm", variant = "primary", icon = "play", keys = { "enter" } })
+		return btn("启动", "start", { key = "primary", size = "sm", variant = "primary", icon = "play", keys = { "enter" } })
 	elseif d.state == "booting" then
-		return btn("启动中", "noop", { key = "end", size = "sm", variant = "primary", busy = true })
+		return btn("启动中", "noop", { key = "primary", size = "sm", variant = "primary", busy = true })
 	elseif d.state == "stopping" then
-		return btn("关闭中", "noop", { key = "end", size = "sm", busy = true })
+		return btn("关闭中", "noop", { key = "primary", size = "sm", busy = true })
 	end
 	return btn("在旁边打开", "beside", {
-		key = "end",
+		key = "primary",
 		size = "sm",
 		variant = "primary",
 		icon = "dock-right",
@@ -591,33 +567,21 @@ local function primary(d: types.Device): Node?
 	})
 end
 
-local function detail(state: State, d: types.Device?, wide: boolean): Node
-	-- Beside the list the card keeps a readable width; under it, it takes the whole row.
-	local bounds = if wide then { min = { w = "44ch" }, max = { w = "60ch" } } else { min = nil, max = nil }
+-- The selected device's pane of the split: a bare card (the split frames it).
+local function detail(d: types.Device?): Node
 	if d == nil then
 		return ui.card("没有选中设备", { muted("在列表中选择一台设备", "hint") }, {
 			key = "detail",
-			min = bounds.min,
-			max = bounds.max,
+			variant = "bare",
 		} :: any)
 	end
-	local children: { Node } = {}
+	local children: { Node } = { actions_row(d) }
 	local props: { [string]: any } = {
 		key = "detail",
 		icon = platform_icon(d),
 		meta = d.os,
-		min = bounds.min,
-		max = bounds.max,
+		variant = "bare",
 	}
-	local p = primary(d)
-	if p then
-		table.insert(children, p)
-		props["end"] = "main.devices.detail.end"
-	end
-	local screen = screen_part(d)
-	if screen then
-		table.insert(children, screen)
-	end
 	local pend = store.pending(d.id)
 	if d.state == "booting" then
 		local since = if pend then pend.since else nil
@@ -630,39 +594,50 @@ local function detail(state: State, d: types.Device?, wide: boolean): Node
 		table.insert(children, bar)
 	end
 	table.insert(children, facts(d))
-	table.insert(children, actions_row(d))
 	return ui.card(d.name, children, props :: any)
 end
 
 local function devices_view(state: State): Node
 	local d = selected(state)
-	local list: { Node } = { filter_bar(state) }
+	local top: { Node } = { filter_bar(state) }
 	local ios_state = store.ios_state()
 	if state.filter == "ios" and ios_state.error then
-		table.insert(list, ui.card("读取 iOS 模拟器失败", {
+		table.insert(top, ui.card("读取 iOS 模拟器失败", {
 			btn("重试", "refresh", { key = "end", size = "sm", icon = "repeat", keys = { "r" } }),
 			ui.code(ios_state.error or ""),
-		}, { key = "ioserr", tone = "error", icon = "warn", ["end"] = "main.devices.list.ioserr.end" }))
+		}, { key = "ioserr", tone = "error", icon = "warn", ["end"] = "main.devices.ioserr.end" }))
 	end
+	local list: Node
 	if #store.devices(nil) == 0 and (ios_state.loaded or not is_macos()) then
-		table.insert(list, N("empty", {
+		list = N("empty", {
 			key = "table",
 			icon = "vibrate",
 			title = "还没有虚拟设备",
 			text = "新建一台 Android 虚拟设备或 iOS 模拟器，就能在这里启动并直接操作它",
 		}, {
 			btn("新建设备", "new", { key = "new", variant = "primary", icon = "plus", keys = { "n" } }),
-		}))
+		})
 	elseif not ios_state.loaded and is_macos() and #store.devices(nil) == 0 then
-		table.insert(list, N("skeleton", { key = "table", shape = "rows", rows = 5 }))
+		list = N("skeleton", { key = "table", shape = "rows", rows = 5 })
 	else
-		table.insert(list, device_table(state))
+		list = device_table(state)
 	end
+	-- The filter bar above, then list and detail in one framed split the user can resize: side by
+	-- side when wide, stacked (list on top) when narrow. The split grows to the block's height and
+	-- each pane scrolls on its own, so neither spills out of the frame or pushes the other away.
 	local wide = state.cx.cols >= 110
-	return N(if wide then "row" else "col", { key = "devices", gap = "lg", align = "stretch" }, {
-		N("col", { key = "list", grow = 1, basis = 0, gap = "sm" }, list),
-		detail(state, d, wide),
-	})
+	table.insert(top, N("split", {
+		key = "panes",
+		dir = if wide then "row" else "col",
+		variant = "hairline",
+		grow = 1,
+		sizes = if wide then { 0.62, 0.38 } else { 0.5, 0.5 },
+		min = if wide then { "48ch", "36ch" } else { "4lines", "6lines" },
+	}, {
+		list,
+		detail(d),
+	}))
+	return N("col", { key = "devices", gap = "sm", grow = 1 }, top)
 end
 
 -- ---------------------------------------------------------------- images view
@@ -955,12 +930,6 @@ end
 local function prefs(): Node
 	local s = store.settings()
 	return N("col", { key = "prefs", gap = "sm" }, {
-		N("switch", {
-			key = "inline",
-			label = "在设备卡片里显示画面",
-			hint = "运行中的设备直接在控制台里显示并可触控；关掉后只在旁边的浏览器面板里显示",
-			on = s.inline,
-		}),
 		N("switch", {
 			key = "window",
 			label = "Android 模拟器同时打开独立窗口",
@@ -1815,9 +1784,14 @@ local function run_confirm(state: State)
 end
 
 local function open_beside(state: State, d: types.Device)
-	local url = bridge.url(d.id, false)
+	local url = bridge.url(d.id)
 	if url == nil then
-		state.cx:toast("info", "画面还没就绪", if bridge.status() == "building" then "正在构建画面组件" else "稍等片刻再试")
+		local status = bridge.status()
+		if status == "error" then
+			state.cx:toast("error", "画面组件不可用", bridge.error())
+		else
+			state.cx:toast("info", "画面还没就绪", if status == "building" then "正在构建画面组件（约 1–3 分钟）" else "稍等片刻再试")
+		end
 		return
 	end
 	state.cx:open(url)
@@ -1923,8 +1897,6 @@ local function device_action(state: State, act: string, id: string?)
 			cx:copy(d.path)
 			cx:toast("success", "已复制路径", util.tilde(d.path))
 		end
-	elseif act == "toggle_inline" then
-		store.set_setting("inline", not store.settings().inline)
 	elseif act == "fix_image" then
 		fix_image(state, d)
 	end
@@ -2023,7 +1995,7 @@ local function on_event(state: State, ev: UiEvent)
 			state.selected = nil
 		elseif ends(ev.id, ".afilter") and type(ev.item) == "string" then
 			state.image_filter = ev.item
-		elseif ev.id == "main.devices.list.table" and type(ev.item) == "string" then
+		elseif ev.id == "main.devices.panes.table" and type(ev.item) == "string" then
 			state.selected = ev.item
 		elseif ev.id == "main.images.atable" and type(ev.item) == "string" then
 			state.image_sel = ev.item
@@ -2031,7 +2003,7 @@ local function on_event(state: State, ev: UiEvent)
 		return
 	end
 	if ev.ev == "activate" then
-		if ev.id == "main.devices.list.table" and type(ev.item) == "string" then
+		if ev.id == "main.devices.panes.table" and type(ev.item) == "string" then
 			state.selected = ev.item
 			primary_action(state)
 		elseif ev.id == "main.images.atable" and type(ev.item) == "string" then
@@ -2044,9 +2016,7 @@ local function on_event(state: State, ev: UiEvent)
 	end
 	if ev.ev == "change" then
 		local on = if type(ev.checked) == "boolean" then ev.checked elseif type(ev.value) == "boolean" then ev.value else nil
-		if on ~= nil and ends(ev.id, ".prefs.inline") then
-			store.set_setting("inline", on)
-		elseif on ~= nil and ends(ev.id, ".prefs.window") then
+		if on ~= nil and ends(ev.id, ".prefs.window") then
 			store.set_setting("window", on)
 		end
 		return
@@ -2055,7 +2025,7 @@ local function on_event(state: State, ev: UiEvent)
 		return
 	end
 	-- Table row menus and button cells carry the row as `item`.
-	if ev.id == "main.devices.list.table" and type(ev.item) == "string" then
+	if ev.id == "main.devices.panes.table" and type(ev.item) == "string" then
 		state.selected = ev.item
 		device_action(state, act, ev.item)
 		return
@@ -2097,8 +2067,6 @@ local function on_event(state: State, ev: UiEvent)
 		state.view = "setup"
 	elseif act == "reload_images" then
 		store.load_images(true)
-	elseif act == "bridge_retry" then
-		store.setup_action(cx, "bridge")
 	elseif act == "sheet_cancel" then
 		close_sheet(state)
 	elseif act == "sheet_submit" then
@@ -2264,7 +2232,8 @@ local function main_view(state: State): Node
 	else
 		view = devices_view(state)
 	end
-	return N("col", { gap = "lg" }, { head(state), nav(state), view })
+	-- Grows to the block's height, so the devices view's split can fill what is left.
+	return N("col", { gap = "lg", grow = 1 }, { head(state), nav(state), view })
 end
 
 local def: BlockDef<State> = {

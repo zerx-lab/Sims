@@ -2,10 +2,7 @@
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const params = new URLSearchParams(location.search);
-  const embed = params.get('embed') === '1';
   const body = document.body;
-  body.classList.toggle('embed', embed);
 
   // ---- addressing: /<token>/screen/<id> -> ws /<token>/ws/<id> ----
   const path = location.pathname;
@@ -98,10 +95,6 @@
       ['shutdown'],
     ],
   };
-  const EMBED_GROUPS = {
-    android: [['back', 'home', 'recents']],
-    ios: [['home', 'lock', 'screenshot']],
-  };
   const GLYPH_WARN =
     'M12 8v5m0 3.2v.05M10.3 4.6 3.5 16.4A2 2 0 0 0 5.2 19.4h13.6a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0z';
   const GLYPH_OFF = 'M12 4.2v7.3M7.2 7.1a7.2 7.2 0 1 0 9.6 0';
@@ -133,7 +126,7 @@
     if (builtFor === st.platform) return;
     builtFor = st.platform;
     toolbar.textContent = '';
-    const groups = (embed ? EMBED_GROUPS : GROUPS)[st.platform] || [];
+    const groups = GROUPS[st.platform] || [];
     groups.forEach((names, gi) => {
       if (gi > 0) {
         const sep = document.createElement('div');
@@ -189,14 +182,14 @@
     dpr = window.devicePixelRatio || 1;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const bottom = embed || vw < 480 || vh < 420;
+    const bottom = vw < 480 || vh < 420;
     body.classList.toggle('bottom', bottom);
     buildToolbar();
 
-    const pad = embed ? 8 : 24;
-    const padTop = embed ? 30 : 46;
-    const gap = embed ? 8 : 14;
-    const bz = embed ? 0 : 10;
+    const pad = 24;
+    const padTop = 46;
+    const gap = 14;
+    const bz = 10;
     const tbW = toolbar.offsetWidth || 52;
     const tbH = toolbar.offsetHeight || 52;
     const availW = vw - pad * 2 - (bottom ? 0 : tbW + gap) - bz * 2;

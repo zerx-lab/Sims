@@ -1,21 +1,21 @@
 --!strict
 -- The window half (window.luau registers it): the palette commands, and the link route that
--- shows a device's screen page (served by sims-bridge on 127.0.0.1) in a browser block docked
--- beside the pane instead of the system browser. A browser block stays live while the console
--- has the keyboard, which an inline `web` node does not.
+-- shows a device's screen page (served by sims-bridge on the host's 127.0.0.1) in a browser block
+-- docked beside the pane instead of the system browser. A browser block in a pane of a remote
+-- session loads the remote machine's localhost, so the page works when the host is another
+-- machine too; a system browser would load this machine's.
 --
--- "Open device screen" works without a console: the host half (lib/store.luau) keeps the device
--- list in kv "live" and answers asks written to kv "ask", so this half picks a device from the
--- list, asks the host to start it when it is off, and opens its page once the bridge serves it.
+-- This half talks to the host half only through `cx.hosts:send` to the window's current host
+-- (answered by lib/store.luau's window channel): kv, files and processes here are this
+-- machine's, not the host's. "Open device screen" works without a console: it lists the devices,
+-- asks the host to start the picked one when it is off, and opens its page once the bridge
+-- serves it.
 
 local M = {}
 
 local KIND = "sims.console"
-local LIVE_KEY = "live"
-local ASK_KEY = "ask"
-local TICK_MS = 400
--- How long to wait for the host to answer a first listing, and for a device to boot.
-local ACK_WAIT_MS = 4000
+-- How long to wait for the host's listing, and for a device to boot.
+local LIST_WAIT_MS = 30 * 1000
 local BOOT_WAIT_MS = 5 * 60 * 1000
 
 type LiveDevice = {
@@ -33,8 +33,6 @@ type Live = {
 	devices: { LiveDevice },
 	bridge: string?,
 	bridge_error: string?,
-	notice: { seq: number, level: ToastLevel, text: string, sub: string? }?,
-	ack: number?,
 }
 
 -- Focuses the console if one is open in this session, else opens one in a split to the right of
@@ -97,58 +95,9 @@ local function show_screen(cx: WindowCx, url: string, owner: number?)
 	end)
 end
 
-local function live(): Live?
-	local ok, v = pcall(tern.kv.get, LIVE_KEY)
-	if ok and type(v) == "table" and type(v.devices) == "table" then
-		return v :: Live
-	end
-	return nil
-end
-
-local function find(snap: Live?, id: string): LiveDevice?
-	if snap then
-		for _, d in snap.devices do
-			if d.id == id then
-				return d
-			end
-		end
-	end
-	return nil
-end
-
--- Writes an ask for the host; its id comes back as `ack` in "live" once answered.
-local function ask(op: string, device: string?): number
-	local id = os.time() * 1000 + math.random(0, 999)
-	pcall(tern.kv.set, ASK_KEY, { id = id, op = op, device = device })
-	return id
-end
-
--- Calls `step` with a fresh cx and "live" every TICK_MS until it returns true; `expired` once
--- `ms` passed without that.
-local function poll(ms: number, step: (cx: WindowCx, snap: Live?) -> boolean, expired: (cx: WindowCx) -> ())
-	local deadline = tern.now() + ms
-	local function tick(cx: WindowCx?)
-		if cx == nil or step(cx, live()) then
-			return
-		end
-		if tern.now() >= deadline then
-			expired(cx)
-			return
-		end
-		tern.timer(TICK_MS, tick)
-	end
-	tern.timer(TICK_MS, tick)
-end
-
 -- Opens a device's screen, asking the host to start the device (or attach it to the bridge)
 -- first when its page isn't served yet.
-local function launch(cx: WindowCx, id: string)
-	local snap = live()
-	local d = find(snap, id)
-	if d == nil then
-		cx:toast("error", "找不到这台设备", "它可能已被删除")
-		return
-	end
+local function launch(cx: WindowCx, d: LiveDevice)
 	if not d.available then
 		cx:toast("error", d.name .. " 无法启动", "缺少它的系统镜像或运行时，去模拟器管理台处理")
 		return
@@ -158,30 +107,18 @@ local function launch(cx: WindowCx, id: string)
 		return
 	end
 	local name = d.name
-	local seen = if snap and snap.notice then snap.notice.seq else 0
-	ask("open", id)
 	cx:toast("info", (if d.state == "off" then "正在启动 " else "正在连接 ") .. name, "画面就绪后在旁边打开")
-	poll(BOOT_WAIT_MS, function(cx2, now)
-		if now == nil then
-			return false
+	cx.hosts:send(nil, { op = "open", device = d.id }, { timeout_ms = BOOT_WAIT_MS }):next(function(r, err, cx2)
+		if cx2 == nil then
+			return
 		end
-		local n = now.notice
-		if n and n.seq > seen and n.level == "error" then
-			cx2:toast("error", n.text, n.sub)
-			return true
+		if type(r) == "table" and type(r.url) == "string" then
+			show_screen(cx2, r.url, cx2.session:focused())
+		elseif type(r) == "table" and type(r.error) == "table" then
+			cx2:toast("error", r.error.text, r.error.sub)
+		else
+			cx2:toast("error", "没能打开 " .. name .. " 的画面", err)
 		end
-		if now.bridge == "error" then
-			cx2:toast("error", "画面组件不可用", now.bridge_error)
-			return true
-		end
-		local x = find(now, id)
-		if x and x.url then
-			show_screen(cx2, x.url, cx2.session:focused())
-			return true
-		end
-		return false
-	end, function(cx2)
-		cx2:toast("error", "等待 " .. name .. " 的画面超时", "去模拟器管理台查看它的状态")
 	end)
 end
 
@@ -215,8 +152,10 @@ local function choose(cx: WindowCx, snap: Live)
 		return order[a] < order[b]
 	end)
 	local items: { PickItem } = {}
+	local by_id: { [string]: LiveDevice } = {}
 	for _, d in list do
 		local state = if d.available then STATE_WORD[d.state] or d.state else "不可用"
+		by_id[d.id] = d
 		table.insert(items, {
 			label = d.name,
 			detail = d.os .. " · " .. state,
@@ -231,8 +170,9 @@ local function choose(cx: WindowCx, snap: Live)
 			if item == nil or cx2 == nil then
 				return
 			end
-			if type(item.device) == "string" then
-				launch(cx2, item.device)
+			local d = if type(item.device) == "string" then by_id[item.device] else nil
+			if d then
+				launch(cx2, d)
 			else
 				open_console(cx2)
 			end
@@ -240,26 +180,21 @@ local function choose(cx: WindowCx, snap: Live)
 	)
 end
 
--- The picker, from the list the host last wrote; with none yet, after the host's first answer.
+-- The picker, over the host's fresh listing.
 local function open_screen(cx: WindowCx)
-	local id = ask("refresh", nil)
-	local snap = live()
-	if snap then
-		choose(cx, snap)
-		return
-	end
-	poll(ACK_WAIT_MS, function(cx2, now)
-		if now and now.ack == id then
-			choose(cx2, now)
-			return true
+	cx.hosts:send(nil, { op = "list" }, { timeout_ms = LIST_WAIT_MS }):next(function(snap, err, cx2)
+		if cx2 == nil then
+			return
 		end
-		return false
-	end, function(cx2)
-		cx2:toast("error", "模拟器未就绪", "当前主机没有加载 sims 插件")
+		if type(snap) ~= "table" or type(snap.devices) ~= "table" then
+			cx2:toast("error", "模拟器未就绪", err or "当前主机没有加载 sims 插件")
+			return
+		end
+		choose(cx2, snap :: Live)
 	end)
 end
 
--- A device page: http://127.0.0.1:<port>/<token>/screen/<device id>, without `?embed=1`.
+-- A device page: http://127.0.0.1:<port>/<token>/screen/<device id>.
 local function is_screen_page(url: string): boolean
 	return string.match(url, "^http://127%.0%.0%.1:%d+/%x+/screen/[^?#]+$") ~= nil
 end

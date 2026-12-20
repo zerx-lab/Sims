@@ -10,11 +10,10 @@
 -- action marks its device `pending` (booting / stopping) until the poll sees the change, so the
 -- list never flickers back to the old state while a command is under way.
 --
--- The window half (window.luau) has no call into this VM; the shared kv carries both ways.
--- Here → window: "live", the devices with their screen pages, the bridge state and the last
--- notice no console could show. Window → here: "ask" = { id, op = "refresh" | "open", device? },
--- read every ASK_POLL_MS. Polling goes on while a console is open, for HOLD_MS after an ask, and
--- while any screen page is open.
+-- The window half (lib/window.luau) reaches this VM only through `cx.hosts:send`, which
+-- host.luau's message hook hands to `M.message` (see "window channel"): the same whether that
+-- window runs on this machine or on another one attached to it. Polling goes on while a console
+-- is open, for HOLD_MS after an ask, and while any screen page is open.
 
 local types = require("./types")
 local util = require("./util")
@@ -48,8 +47,6 @@ export type Pending = { state: types.DeviceState, since: number, act: string }
 export type Settings = {
 	-- SDK folder chosen by the user (nil: detect).
 	sdk_root: string?,
-	-- Show the running device's screen inside the console's detail card.
-	inline: boolean,
 	-- Launch Android emulators with their own window too.
 	window: boolean,
 	-- Folder screenshots go to.
@@ -62,12 +59,20 @@ local BOOT_TIMEOUT_MS = 6 * 60 * 1000
 local STOP_TIMEOUT_MS = 60 * 1000
 local CACHE_TTL_S = 12 * 3600
 local JOB_LINGER_MS = 6000
-local ASK_POLL_MS = 500
 local HOLD_MS = 5 * 60 * 1000
-local LIVE_KEY = "live"
-local ASK_KEY = "ask"
 
-export type Notice = { seq: number, level: ToastLevel, text: string, sub: string? }
+-- A window half's ask waiting for its answer (see "window channel").
+type Waiter = {
+	ev: HostMessage,
+	op: "list" | "open",
+	device: string?,
+	-- "open": the device was looked at (and started when off) on a listing after the ask.
+	started: boolean,
+	-- "open": dropped unanswered after this; the window has stopped waiting by then.
+	deadline: number,
+	-- "open": an error no console could show, answered instead.
+	failed: any?,
+}
 
 local S = {
 	sdk = nil :: types.Sdk?,
@@ -101,22 +106,15 @@ local S = {
 	refreshed_at = nil :: number?,
 	settings = nil :: Settings?,
 	started = false,
-	-- Window channel: the "live" JSON last written, the last ask seen and the one answered (its
-	-- refresh finished), polling kept on until `hold_until`, a device to start once listed.
-	live = nil :: string?,
-	ask = nil :: number?,
-	acked = nil :: number?,
+	-- Window channel: asks not answered yet, polling kept on until `hold_until`.
+	waiters = {} :: { Waiter },
 	hold_until = 0,
-	want_open = nil :: string?,
-	watch = nil :: TimerHandle?,
-	notice = nil :: Notice?,
-	notice_seq = 0,
 }
 
 -- ---------------------------------------------------------------- settings
 
 local function default_settings(): Settings
-	return { sdk_root = nil, inline = true, window = false, shot_dir = util.home() .. "/Desktop" }
+	return { sdk_root = nil, window = false, shot_dir = util.home() .. "/Desktop" }
 end
 
 function M.settings(): Settings
@@ -129,9 +127,6 @@ function M.settings(): Settings
 	if ok and type(v) == "table" then
 		if type(v.sdk_root) == "string" and v.sdk_root ~= "" then
 			s.sdk_root = v.sdk_root
-		end
-		if type(v.inline) == "boolean" then
-			s.inline = v.inline
 		end
 		if type(v.window) == "boolean" then
 			s.window = v.window
@@ -149,7 +144,6 @@ function M.set_setting(key: string, value: any)
 	s[key] = value
 	pcall(tern.kv.set, "settings", {
 		sdk_root = s.sdk_root,
-		inline = s.inline,
 		window = s.window,
 		shot_dir = s.shot_dir,
 	})
@@ -163,6 +157,9 @@ end
 
 -- ---------------------------------------------------------------- subscribers
 
+-- Defined in "window channel".
+local answer_waiters: () -> ()
+
 local function flush_now()
 	S.flush = nil
 	for pane, cx in S.subs do
@@ -173,7 +170,7 @@ local function flush_now()
 			S.subs[pane] = nil
 		end
 	end
-	M.publish()
+	answer_waiters()
 end
 
 -- Re-renders every subscribed block on the next tick (several changes in one tick render once).
@@ -210,8 +207,8 @@ local function prune_subs(): boolean
 	return any
 end
 
--- Shows a toast in `cx`'s windows, else in an open console's. With neither, it becomes the
--- notice in "live", for a window waiting on an ask.
+-- Shows a toast in `cx`'s windows, else in an open console's. With neither, an error answers the
+-- windows waiting on an "open" ask instead.
 function M.toast(cx: BlockCx?, level: ToastLevel, text: string, sub: string?)
 	local target = cx
 	local last = S.last_cx
@@ -224,9 +221,14 @@ function M.toast(cx: BlockCx?, level: ToastLevel, text: string, sub: string?)
 		end)
 		return
 	end
-	S.notice_seq += 1
-	S.notice = { seq = S.notice_seq, level = level, text = text, sub = sub }
-	M.changed()
+	if level == "error" then
+		for _, w in S.waiters do
+			if w.op == "open" and w.failed == nil then
+				w.failed = { error = { text = text, sub = sub } }
+			end
+		end
+		M.changed()
+	end
 end
 
 -- ---------------------------------------------------------------- jobs
@@ -673,10 +675,6 @@ function M.shutdown()
 		S.poll:cancel()
 		S.poll = nil
 	end
-	if S.watch then
-		S.watch:cancel()
-		S.watch = nil
-	end
 	for _, j in S.jobs do
 		if j.status == "running" and j.cancel then
 			pcall(j.cancel)
@@ -687,8 +685,19 @@ end
 
 -- ---------------------------------------------------------------- window channel
 
--- Writes "live" when it changed. An ask counts as answered once no iOS listing is under way.
-function M.publish()
+-- The window half asks with `cx.hosts:send` (works from a window on another machine too, which
+-- shares no kv or files with this one); each ask waits in S.waiters until it can be answered:
+--   { op = "list" } → { devices, bridge, bridge_error } once the listing it started is in;
+--   { op = "open", device } → starts the device when off, then { url } once its screen page is
+--   served, or { error = { text, sub } } when it can't be.
+-- Every ask keeps polling on for HOLD_MS, so the device a window waits on is seen to boot.
+
+local function failure(text: string, sub: string?): any
+	return { error = { text = text, sub = sub } }
+end
+
+-- The devices as the window half's picker shows them.
+local function listing(): any
 	local list: { any } = {}
 	for _, d in M.devices(nil) do
 		table.insert(list, {
@@ -699,84 +708,99 @@ function M.publish()
 			model = d.model,
 			state = d.state,
 			available = d.available,
-			url = bridge.url(d.id, false),
+			url = bridge.url(d.id),
 		})
 	end
-	if not S.ios_loading then
-		S.acked = S.ask
-	end
-	local snap = {
-		devices = tern.json.array(list),
-		bridge = bridge.status(),
-		bridge_error = bridge.error(),
-		notice = S.notice,
-		ack = S.acked,
-	}
-	local text = tern.json.encode(snap)
-	if text ~= S.live then
-		S.live = text
-		pcall(tern.kv.set, LIVE_KEY, snap)
-	end
+	return { devices = tern.json.array(list), bridge = bridge.status(), bridge_error = bridge.error() }
 end
 
-local function answer(a: { [string]: any })
-	S.ask = a.id
+-- An "open" ask's answer, nil while there is none yet. The first listing after the ask starts the
+-- device when off; then it waits for the bridge to serve the device's page.
+local function open_answer(w: Waiter): any?
+	if w.failed then
+		return w.failed
+	end
+	local d = M.device(w.device)
+	if d == nil then
+		return failure("找不到这台设备", "它可能已被删除")
+	end
+	if not w.started then
+		w.started = true
+		if not d.available then
+			return failure(d.name .. " 无法启动", d.error)
+		end
+		if d.state == "off" then
+			M.start(nil, d.id, nil)
+			return nil
+		end
+	end
+	local url = bridge.url(d.id)
+	if url then
+		return { url = url }
+	end
+	if bridge.status() == "error" then
+		return failure("画面组件不可用", bridge.error())
+	end
+	return nil
+end
+
+-- Answers the asks that can be, after each change; none while an iOS listing is under way.
+answer_waiters = function()
+	if #S.waiters == 0 or S.ios_loading then
+		return
+	end
+	local now = tern.now()
+	local snap: any = nil
+	local keep: { Waiter } = {}
+	for _, w in S.waiters do
+		local reply: any = nil
+		if w.op == "list" then
+			snap = snap or listing()
+			reply = snap
+		elseif now < w.deadline then
+			reply = open_answer(w)
+		else
+			continue
+		end
+		if reply == nil then
+			table.insert(keep, w)
+		else
+			w.ev:reply(reply)
+		end
+	end
+	S.waiters = keep
+end
+
+-- A window half's ask (host.luau's message hook); answered later through `ev:reply`.
+function M.message(ev: HostMessage)
+	local data = ev.data
+	local op = if type(data) == "table" then data.op else nil
+	if op == "list" then
+		table.insert(S.waiters, { ev = ev, op = "list", device = nil, started = false, deadline = 0, failed = nil })
+	elseif op == "open" and type(data.device) == "string" then
+		table.insert(S.waiters, {
+			ev = ev,
+			op = "open",
+			device = data.device,
+			started = false,
+			deadline = tern.now() + HOLD_MS,
+			failed = nil,
+		})
+	else
+		-- A window half of another version of this plugin.
+		ev:reply(failure("模拟器插件版本不一致", "请把本机与远程主机的 sims 插件更新到同一版本"))
+		return
+	end
 	S.hold_until = tern.now() + HOLD_MS
-	if a.op == "open" and type(a.device) == "string" then
-		S.want_open = a.device
-	end
-	if not S.started then
-		S.started = true
-		M.detect()
-	end
 	M.refresh()
 	schedule()
 end
 
--- The device an "open" ask named, once the listing it waited for is in: start it when off.
-local function open_wanted()
-	local id = S.want_open
-	if id == nil or S.ios_loading then
-		return
-	end
-	S.want_open = nil
-	local d = M.device(id)
-	if d == nil then
-		M.toast(nil, "error", "找不到这台设备", "它可能已被删除")
-	elseif not d.available then
-		M.toast(nil, "error", d.name .. " 无法启动", d.error)
-	elseif d.state == "off" then
-		M.start(nil, id, nil)
-	end
-end
-
-local function watch()
-	S.watch = tern.timer(ASK_POLL_MS, function()
-		S.watch = nil
-		local ok, a = pcall(tern.kv.get, ASK_KEY)
-		if ok and type(a) == "table" and type(a.id) == "number" and a.id ~= S.ask then
-			answer(a)
-		end
-		open_wanted()
-		if S.poll == nil and held() then
-			schedule()
-		end
-		watch()
-	end)
-end
-
--- Host start: one listing (restarting the bridge for devices already running), then answer asks.
--- An ask left from before is not replayed.
+-- Host start: one listing, restarting the bridge for devices already running.
 function M.serve()
-	local ok, a = pcall(tern.kv.get, ASK_KEY)
-	if ok and type(a) == "table" and type(a.id) == "number" then
-		S.ask = a.id
-	end
-	S.acked = S.ask
 	S.started = true
 	M.detect()
 	M.refresh()
-	watch()
 end
 
 -- ---------------------------------------------------------------- catalogs

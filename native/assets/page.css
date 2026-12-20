@@ -7,7 +7,6 @@
   --line: rgba(0, 0, 0, 0.09);
   --hover: rgba(0, 0, 0, 0.06);
   --press: rgba(0, 0, 0, 0.12);
-  --ring: rgba(0, 0, 0, 0.14);
   --bezel: #1c1c1e;
   --accent: #0a7aff;
   --ok: #2ec76a;
@@ -31,7 +30,6 @@
     --line: rgba(255, 255, 255, 0.12);
     --hover: rgba(255, 255, 255, 0.09);
     --press: rgba(255, 255, 255, 0.17);
-    --ring: rgba(255, 255, 255, 0.16);
     --accent: #3d93ff;
     --shadow: 0 26px 60px rgba(0, 0, 0, 0.65), 0 4px 14px rgba(0, 0, 0, 0.5);
     --bar-shadow: 0 10px 28px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.4);
@@ -58,10 +56,6 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-body.embed {
-  --bz: 0px;
-}
-
 #layout {
   position: absolute;
   inset: 0;
@@ -77,10 +71,6 @@ body.bottom #layout {
   gap: 14px;
 }
 
-body.embed #layout {
-  gap: 8px;
-}
-
 /* ---- device ---- */
 
 #device {
@@ -92,11 +82,6 @@ body.embed #layout {
   box-shadow: var(--shadow), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
 }
 
-body.embed #device {
-  background: none;
-  box-shadow: none;
-}
-
 #screenwrap {
   position: relative;
   width: 200px;
@@ -105,10 +90,6 @@ body.embed #device {
   border-radius: var(--r);
   background: #000;
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.09);
-}
-
-body.embed #screenwrap {
-  box-shadow: 0 0 0 1px var(--ring);
 }
 
 #screen {
@@ -249,12 +230,6 @@ body.bottom #toolbar {
   flex-direction: row;
 }
 
-body.embed #toolbar {
-  padding: 3px;
-  border-radius: 13px;
-  gap: 1px;
-}
-
 #toolbar .sep {
   flex: none;
   width: 20px;
@@ -283,12 +258,6 @@ body.bottom #toolbar .sep {
   color: var(--fg);
   cursor: pointer;
   transition: background 0.12s, transform 0.08s, opacity 0.15s;
-}
-
-body.embed .btn {
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
 }
 
 .btn svg {
@@ -383,12 +352,6 @@ body.bottom .btn::after {
   line-height: 1.3;
   white-space: nowrap;
   pointer-events: none;
-}
-
-body.embed #pill {
-  top: 6px;
-  padding: 3px 10px 3px 8px;
-  font-size: 11px;
 }
 
 #pill .name {

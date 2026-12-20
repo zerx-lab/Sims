@@ -477,12 +477,11 @@ function M.viewers(): number
 end
 
 -- The device's screen page, nil until the bridge is ready and the device attached.
-function M.url(id: string, embed: boolean?): string?
+function M.url(id: string): string?
 	if st.status ~= "ready" or st.port == nil or st.token == nil or st.attached[id] == nil then
 		return nil
 	end
-	local url = "http://127.0.0.1:" .. tostring(st.port) .. "/" .. st.token .. "/screen/" .. util.url_encode(id)
-	return if embed then url .. "?embed=1" else url
+	return "http://127.0.0.1:" .. tostring(st.port) .. "/" .. st.token .. "/screen/" .. util.url_encode(id)
 end
 
 -- The address prefix every screen page starts with (for the window half's link route).

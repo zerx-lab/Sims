@@ -224,7 +224,7 @@ end
 do
 	local w = setup()
 	local env = w.env
-	w.def.event(w.st, { ev = "select", id = "main.devices.list.table", item = "android:" .. AVD }, w.cx)
+	w.def.event(w.st, { ev = "select", id = "main.devices.panes.table", item = "android:" .. AVD }, w.cx)
 	key(w, "enter")
 	env.drain()
 	local launch = call_with(env, function(argv)
@@ -259,13 +259,12 @@ do
 	assert(string.find(attach :: string, "emulator-5554", 1, true), "attach carries the serial")
 	assert(string.find(attach :: string, "8554", 1, true), "attach carries the gRPC port")
 
-	-- The detail card shows the live screen; Enter opens it beside the console.
-	local web = kind(view(w).main, "web")
-	assert(web, "inline screen")
-	assert(string.find(web.p.url, "^http://127%.0%.0%.1:5000/%x+/screen/android%%3APixel_8_API_35%?embed=1$"), "embed url " .. web.p.url)
+	-- The screen is never drawn inside the card: a remote window would load its own localhost.
+	-- Enter opens the page through the window's link route, into a browser block beside.
+	eq(kind(view(w).main, "web"), nil, "no inline screen")
 	key(w, "enter")
 	eq(#w.cx.opened, 1, "opened beside")
-	assert(not string.find(w.cx.opened[1], "embed", 1, true), "full page beside")
+	assert(string.find(w.cx.opened[1], "^http://127%.0%.0%.1:5000/%x+/screen/android%%3APixel_8_API_35$"), "page url " .. w.cx.opened[1])
 
 	-- s stops it through adb.
 	key(w, "s")

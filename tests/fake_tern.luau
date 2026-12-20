@@ -939,10 +939,52 @@ function F.new(opts: { [string]: any }?)
 			function a:next(fn: any)
 				a.fn = fn
 			end
-			function a.settle(value: any)
+			function a.settle(value: any, err: string?)
 				assert(a.fn, "awaitable settled before :next")
-				a.fn(value, nil, cx)
+				a.fn(value, err, cx)
 			end
+			return a
+		end
+		-- Messages to the host half: `w.sends` records them. Each reaches the host's `message`
+		-- hook on the next drain, as JSON both ways; the first answer (the hook's non-nil return
+		-- or `ev:reply`) settles it, else it fails with no hook or after `timeout_ms`.
+		w.sends = {} :: { any }
+		local function wire(v: any): any
+			local out = {}
+			encode(v, out)
+			return decode(table.concat(out))
+		end
+		cx.hosts.send = function(_self: any, host: any, data: any, opts: any?): any
+			local a = awaitable()
+			table.insert(w.sends, { host = host, data = data, opts = opts })
+			local done = false
+			local function finish(value: any, err: string?)
+				if done then
+					return
+				end
+				done = true
+				table.insert(env.queue, function()
+					a.settle(value, err)
+				end)
+			end
+			table.insert(env.queue, function()
+				local hook = env.handlers.message
+				if hook == nil then
+					finish(nil, "no message hook answered")
+					return
+				end
+				local ev: any = { data = wire(data) }
+				function ev:reply(value: any)
+					finish(wire(value), nil)
+				end
+				local r = hook(ev, nil)
+				if r ~= nil then
+					finish(wire(r), nil)
+				end
+			end)
+			env.tern.timer((opts and opts.timeout_ms) or 30000, function()
+				finish(nil, "timed out")
+			end)
 			return a
 		end
 		-- Pickers shown: `{opts, answer}`; `w.picks[i].answer.settle(item)` chooses.

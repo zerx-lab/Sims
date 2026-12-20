@@ -41,7 +41,6 @@ mod tests {
             "t: 'button'",
             "t: 'view'",
             "t: 'ping'",
-            "embed",
             "设备未运行",
         ] {
             assert!(page.contains(needle), "missing {needle}");

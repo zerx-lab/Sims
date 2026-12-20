@@ -1,8 +1,8 @@
 --!strict
--- "Open device screen" without a console: the window half (window.luau) picks a device from the
--- host's kv list, asks the host (lib/store.luau serve) to start it, and opens its screen page in
--- a browser block once the bridge serves it. Also the failure paths: a boot error reported back,
--- and no host answering.
+-- "Open device screen" without a console: the window half (window.luau) asks the host half
+-- (host.luau's message hook, lib/store.luau's window channel) for its devices through
+-- `cx.hosts:send`, asks it to start the picked one, and opens its screen page in a browser block
+-- once the bridge serves it. Also the failure paths: a boot error answered back, and no host half.
 
 local F = require("./fake_tern")
 local harness = require("./harness")
@@ -62,7 +62,12 @@ local function setup(serve: boolean): World
 	end
 	harness.fresh(env)
 	if serve then
-		require("../lib/store").serve()
+		-- As host.luau does.
+		local store = require("../lib/store")
+		store.serve()
+		env.tern.on("message", function(ev: any)
+			store.message(ev)
+		end)
 	end
 	require("../lib/window").register()
 	w.win = env.window()
@@ -90,7 +95,11 @@ do
 	local w = setup(true)
 	local env = w.env
 	env.commands.screen.run(w.win.cx)
-	eq(#w.win.picks, 1, "picker shows at once from the host's list")
+	eq(#w.win.picks, 0, "picker waits for the host's listing")
+	env.advance(10)
+	eq(w.win.sends[1].host, nil, "asks the window's current host")
+	eq(w.win.sends[1].data.op, "list", "asks for the listing")
+	eq(#w.win.picks, 1, "picker shows the host's listing")
 	local pick = w.win.picks[1]
 	local phone = item(pick, "iPhone 18 Pro")
 	eq(phone.device, "ios:" .. UDID, "item carries the device id")
@@ -99,6 +108,9 @@ do
 
 	pick.answer.settle(phone)
 	eq(w.win.toasts[#w.win.toasts].text, "正在启动 iPhone 18 Pro", "start announced")
+	local ask = w.win.sends[2]
+	eq(ask.data.op, "open", "asks the host to open it")
+	eq(ask.data.device, "ios:" .. UDID, "for the picked device")
 	env.advance(1000)
 	assert(w.booted, "host booted the simulator for the ask")
 
@@ -118,6 +130,7 @@ do
 	-- Asked again, a running device's page is focused, not opened twice.
 	local opens = #w.win.browser_ops
 	env.commands.screen.run(w.win.cx)
+	env.advance(10)
 	local again = w.win.picks[2]
 	local running = item(again, "iPhone 18 Pro")
 	eq(running.group, "运行中", "running group")
@@ -150,6 +163,7 @@ do
 		message = "web links open in the default browser here (Settings › General › Links): open the page there",
 	}
 	env.commands.screen.run(w.win.cx)
+	env.advance(10)
 	w.win.picks[1].answer.settle(item(w.win.picks[1], "iPhone 18 Pro"))
 	env.advance(3000)
 	env.spawns[#env.spawns].out('{"ev":"ready","port":5000,"version":"0.1.0"}')
@@ -173,6 +187,7 @@ do
 	w.win.browser_refuses = { kind = "failed", message = "the browser block did not mount" }
 	w.win.browser_blocks = {}
 	env.commands.screen.run(w.win.cx)
+	env.advance(10)
 	w.win.picks[2].answer.settle(item(w.win.picks[2], "iPhone 18 Pro"))
 	env.drain()
 	eq(#w.win.docked, 1, "nothing docked")
@@ -187,6 +202,7 @@ do
 	local env = w.env
 	w.boot_fails = true
 	env.commands.screen.run(w.win.cx)
+	env.advance(10)
 	w.win.picks[1].answer.settle(item(w.win.picks[1], "iPhone 18 Pro"))
 	env.advance(3000)
 	local t = w.win.toasts[#w.win.toasts]
@@ -200,14 +216,14 @@ do
 	eq(#w.win.toasts, n, "wait stopped")
 end
 
--- ---------------------------------------------------------------- no host answering
+-- ---------------------------------------------------------------- no host half
 
 do
 	local w = setup(false)
 	local env = w.env
 	env.commands.screen.run(w.win.cx)
-	eq(#w.win.picks, 0, "no list to pick from yet")
-	env.advance(5000)
+	env.drain()
+	eq(#w.win.picks, 0, "nothing to pick from")
 	local t = w.win.toasts[#w.win.toasts]
 	assert(t and t.level == "error" and t.text == "模拟器未就绪", "no host reported")
 end
